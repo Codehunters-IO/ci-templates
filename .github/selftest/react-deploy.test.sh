@@ -68,11 +68,11 @@ rc=$(s3 'static/, assets/')
 p1=$(line_of "--include static/*"); p2=$(line_of "--cache-control no-cache")
 [ "$rc" = 0 ] && [ -n "$p1" ] && [ -n "$p2" ] && [ "$p1" -lt "$p2" ] \
   && ok 's3: hashed assets go up before the entry points' || fail "s3: pass order (rc=$rc p1=$p1 p2=$p2)"
-grep -F -- '--include static/*' "$tmp/calls" | grep -qF 'immutable' \
-  && ! grep -F -- '--include static/*' "$tmp/calls" | grep -qF -- '--delete' \
+grep -qF 'immutable' <<<"$(grep -F -- '--include static/*' "$tmp/calls")" \
+  && ! grep -qF -- '--delete' <<<"$(grep -F -- '--include static/*' "$tmp/calls")" \
   && ok 's3: assets immutable and never --delete' || fail 's3: asset pass headers'
-grep -F -- 'no-cache' "$tmp/calls" | grep -qF -- '--exclude static/*' \
-  && grep -F -- 'no-cache' "$tmp/calls" | grep -qF -- '--delete' \
+grep -qF -- '--exclude static/*' <<<"$(grep -F -- 'no-cache' "$tmp/calls")" \
+  && grep -qF -- '--delete' <<<"$(grep -F -- 'no-cache' "$tmp/calls")" \
   && ok 's3: entry pass revalidates and deletes outside the asset prefixes' || fail 's3: entry pass flags'
 grep -qF 's3 rm s3://bucket/static/js/main.old.js' "$tmp/calls" \
   && ! grep -qF 's3 rm s3://bucket/static/js/main.abc.js' "$tmp/calls" \

@@ -105,7 +105,7 @@ rc=$(commit_ dev no)
 before=$(git -C "$origin" rev-parse main)
 rc=$(commit_ dev yes)
 [ "$rc" = 0 ] && [ "$(promoted)" = true ] && [ "$(git -C "$origin" rev-parse main)" != "$before" ] \
-  && git -C "$origin" log -1 --format=%B main | grep -qF "Digest: $DIGEST" && [ ! -s "$tmp/gh.log" ] \
+  && grep -qF "Digest: $DIGEST" <<<"$(git -C "$origin" log -1 --format=%B main)" && [ ! -s "$tmp/gh.log" ] \
   && ok 'commit: a direct environment lands on main with the digest in the message' || fail "commit: direct (rc=$rc)"
 
 before=$(git -C "$origin" rev-parse main)
