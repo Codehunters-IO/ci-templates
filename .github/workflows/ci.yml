@@ -640,6 +640,14 @@ jobs:
       - name: Check every on-by-default switch is reachable from the caller
         run: .github/selftest/reachable-switches.test.sh
 
+      # The release canary is what stands between a bad release and every consumer's
+      # trunk. v2.9.0 made every java-main-pipeline@v2 caller abort with zero jobs and
+      # no logs, and nothing static can see it: actionlint passes at that tag. Both of
+      # the gate's own failure directions are in the table -- passing a tag that does
+      # not resolve, and failing a release that is fine.
+      - name: Run the release canary gate against its case table
+        run: .github/selftest/release-canary.test.sh
+
   version-bump-rules:
     name: Version bump rules agree
     runs-on: ubuntu-latest
