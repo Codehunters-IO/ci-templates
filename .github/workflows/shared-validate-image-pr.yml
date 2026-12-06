@@ -199,6 +199,16 @@ jobs:
         with:
           scandir: ${{ inputs.shellcheck_scandir }}
           severity: ${{ inputs.shellcheck_severity }}
+          # Pinned for the same reason ci.yml pins actionlint: this is the gate, so
+          # it should not change under us. Pinning the action by SHA pinned the
+          # action, not the tool -- `version` was unset, so it fetched shellcheck's
+          # `stable`, which is a rolling tag whose assets are replaced in place. Its
+          # release date still reads 2020-03-07, so nothing about it looks like it
+          # moved. v0.12.0 landed on 2026-12-03 and its new SC2337 turned this job
+          # red on an untouched develop, against scripts that had passed for weeks.
+          # A linter bump changes what the gate means, so it belongs in a pull
+          # request, not in whatever release happens to be newest that morning.
+          version: v0.12.0
 
   gate:
     name: ${{ inputs.gate_name }}
