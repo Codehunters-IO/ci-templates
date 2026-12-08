@@ -30,9 +30,215 @@ jobs:
       # startup with zero jobs. Pull-request runs and leaf workflows were unaffected.
       annotated: false
 
+  # Why this job exists, and why it sits between the two.
+  #
+  # On 2026-11-14, v2.9.0 made every caller of java-main-pipeline.yml@v2 abort with
+  # startup_failure and zero jobs. The symptom is diagnostically mute: no logs, no
+  # check-runs, no annotations -- the pipeline simply refuses to start, and the only
+  # fix available to a consumer is to pin an older tag. Trunk went red in every Java
+  # repository at once and stayed red until the alias was moved back by hand.
+  #
+  # Nothing caught it, and nothing could have: actionlint passes at that tag, the YAML
+  # parses, every ./ uses: target exists and every needs: resolves to a real job. The
+  # failure appears only when GitHub resolves the graph for a real caller, so the only
+  # detector is a real run. That is what this job is.
+  #
+  # It pushes an orphan branch holding one workflow -- a push-triggered consumer whose
+  # uses: names the version tag just cut -- and asserts the run it triggers has jobs.
+  # The caller's ref cannot be an expression, which is why the file is generated rather
+  # than committed. run_build: false leaves every job skipped, so the run costs seconds:
+  # what is being measured is whether GitHub resolved the graph at all, and a skipped job
+  # is still a job, while startup_failure is zero of them.
+  #
+  # It fails closed. If the canary cannot be judged -- no run appears, or the run never
+  # finishes -- the alias does not move, consumers stay on the release they have, and the
+  # new version tag is still there for anyone who wants to pin it deliberately.
+  canary:
+    name: Canary consumer resolves the new tag
+    needs: tag
+    if: needs.tag.outputs.version_tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write  # pushes and deletes the canary branch
+      actions: read    # reads the run the canary branch triggers
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true  # the canary branch is pushed with this token
+
+      - name: Run a push-event consumer against the new tag
+        env:
+          VERSION_TAG: ${{ needs.tag.outputs.version_tag }}
+          CANARY_BRANCH: canary/release
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # How long to wait for the run to register, and then to finish. Every job
+          # in it skips, so a healthy canary completes in well under a minute; these
+          # are generous so that a slow queue is not read as a broken release.
+          APPEAR_TIMEOUT: '180'
+          FINISH_TIMEOUT: '600'
+        run: |
+          set -euo pipefail
+
+          # The caller GitHub will resolve. Its ref has to be a literal, which is the
+          # whole reason this file is generated at release time instead of committed.
+          CANARY_FILE=$(mktemp)
+          cat > "$CANARY_FILE" <<YAML
+          name: Release canary
+          on: push
+
+          # The consumer contract, declared. Without this block the canary
+          # inherits this repository's default token, which is read-only, so
+          # java-main-pipeline's five write scopes would all exceed it and every
+          # tag -- good ones included -- would abort at startup. The alias would
+          # then never move again. Granting exactly what a real caller grants is
+          # also what makes the canary notice a pipeline that started asking for
+          # more: measured on v2.9.0, where adding pull-requests: write to the
+          # template killed every consumer that grants these four.
+          permissions:
+            contents: write
+            packages: write
+            issues: write
+            id-token: write
+
+          jobs:
+            resolve:
+              uses: ${REPO}/.github/workflows/java-main-pipeline.yml@${VERSION_TAG}
+              with:
+                run_build: false
+          YAML
+
+          # Built with plumbing so the checkout is never mutated: an orphan commit
+          # whose tree is one file, pushed by sha. Nothing else can live on that
+          # branch, so no other workflow in this repository can be triggered by it.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          BLOB=$(git hash-object -w "$CANARY_FILE")
+          T_WF=$(printf '100644 blob %s\tcanary.yml\n' "$BLOB" | git mktree)
+          T_GH=$(printf '040000 tree %s\tworkflows\n' "$T_WF" | git mktree)
+          T_ROOT=$(printf '040000 tree %s\t.github\n' "$T_GH" | git mktree)
+          COMMIT=$(printf 'chore(canary): resolve %s\n' "$VERSION_TAG" | git commit-tree "$T_ROOT")
+
+          cleanup() {
+            git push --quiet origin ":refs/heads/${CANARY_BRANCH}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          git push --quiet --force origin "${COMMIT}:refs/heads/${CANARY_BRANCH}"
+          echo "canary branch ${CANARY_BRANCH} at ${COMMIT}"
+
+          # Wait for the run to register. A run that never appears is itself a
+          # failure: a consumer pushing to its own trunk would see the same nothing.
+          RUN_ID=''
+          deadline=$(( $(date +%s) + APPEAR_TIMEOUT ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            RUN_ID=$(gh api "repos/${REPO}/actions/runs?head_sha=${COMMIT}&per_page=1" \
+                       --jq '.workflow_runs[0].id // empty' 2>/dev/null || true)
+            if [ -n "$RUN_ID" ]; then break; fi
+            sleep 5
+          done
+
+          if [ -z "$RUN_ID" ]; then
+            {
+              echo "CANARY_STATE=absent"
+              echo "CANARY_CONCLUSION="
+              echo "CANARY_JOBS=0"
+              echo "CANARY_RUN_URL="
+            } >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          RUN_URL="https://github.com/${REPO}/actions/runs/${RUN_ID}"
+          echo "canary run ${RUN_URL}"
+
+          STATUS=''
+          CONCLUSION=''
+          deadline=$(( $(date +%s) + FINISH_TIMEOUT ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            INFO=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" \
+                     --jq '[.status, (.conclusion // "")] | @tsv' 2>/dev/null || printf '\t')
+            STATUS=${INFO%%$'\t'*}
+            CONCLUSION=${INFO#*$'\t'}
+            if [ "$STATUS" = "completed" ]; then break; fi
+            sleep 5
+          done
+
+          # The discriminator. startup_failure reports zero jobs and zero check-runs;
+          # a graph that resolved reports its jobs even when every one of them skipped.
+          JOBS=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=1" \
+                   --jq '.total_count // 0' 2>/dev/null || echo 0)
+
+          STATE=running
+          if [ "$STATUS" = "completed" ]; then STATE=completed; fi
+
+          {
+            echo "CANARY_STATE=${STATE}"
+            echo "CANARY_CONCLUSION=${CONCLUSION}"
+            echo "CANARY_JOBS=${JOBS}"
+            echo "CANARY_RUN_URL=${RUN_URL}"
+          } >> "$GITHUB_ENV"
+
+      # Reads env only, so .github/selftest/release-canary.test.sh can extract this
+      # body and run it verbatim against a table of outcomes. Keep it that way: the
+      # moment it reads ${{ }} the test stops testing what the release runs.
+      - name: Assert the canary resolved the workflow graph
+        env:
+          VERSION_TAG: ${{ needs.tag.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+
+          verdict() {
+            echo "### Canary: $1" >> "$GITHUB_STEP_SUMMARY"
+            if [ -n "${CANARY_RUN_URL:-}" ]; then
+              echo "$CANARY_RUN_URL" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+
+          if [ "${CANARY_STATE:-}" = "absent" ]; then
+            verdict "no run ever registered for ${VERSION_TAG}. Alias not moved."
+            echo "A push to a branch carrying a consumer of ${VERSION_TAG} triggered nothing." >&2
+            exit 1
+          fi
+
+          if [ "${CANARY_STATE:-}" != "completed" ]; then
+            verdict "run did not finish in time. Alias not moved."
+            echo "Inconclusive, so the alias stays where it is." >&2
+            exit 1
+          fi
+
+          # A job count that is not a number means the probe failed, not that the
+          # graph resolved. Without this, `[ "N/A" -lt 1 ]` returns 2, the if reads
+          # false, and an unverified tag walks straight to the success verdict.
+          case "${CANARY_JOBS:-}" in
+            ''|*[!0-9]*)
+              verdict "job count '${CANARY_JOBS:-}' is not a number. Alias not moved."
+              echo "The probe produced no usable job count, so nothing was verified." >&2
+              exit 1
+              ;;
+          esac
+
+          if [ "${CANARY_JOBS:-0}" -lt 1 ]; then
+            verdict "**${VERSION_TAG} does not resolve for a consumer.** Alias not moved."
+            echo "The run reported ${CANARY_JOBS:-0} jobs, conclusion '${CANARY_CONCLUSION:-}'." >&2
+            echo "This is the v2.9.0 failure: consumers pinned to the alias would all abort." >&2
+            exit 1
+          fi
+
+          if [ "${CANARY_CONCLUSION:-}" = "startup_failure" ]; then
+            verdict "**${VERSION_TAG} aborted at startup.** Alias not moved."
+            exit 1
+          fi
+
+          verdict "${VERSION_TAG} resolves, ${CANARY_JOBS} job(s). Alias may move."
+
   major-alias:
     name: Move floating major tag
-    needs: tag
+    needs: [tag, canary]
     if: needs.tag.outputs.version_tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
