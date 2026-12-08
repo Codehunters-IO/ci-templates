@@ -90,6 +90,21 @@ jobs:
           cat > "$CANARY_FILE" <<YAML
           name: Release canary
           on: push
+
+          # The consumer contract, declared. Without this block the canary
+          # inherits this repository's default token, which is read-only, so
+          # java-main-pipeline's five write scopes would all exceed it and every
+          # tag -- good ones included -- would abort at startup. The alias would
+          # then never move again. Granting exactly what a real caller grants is
+          # also what makes the canary notice a pipeline that started asking for
+          # more: measured on v2.9.0, where adding pull-requests: write to the
+          # template killed every consumer that grants these four.
+          permissions:
+            contents: write
+            packages: write
+            issues: write
+            id-token: write
+
           jobs:
             resolve:
               uses: ${REPO}/.github/workflows/java-main-pipeline.yml@${VERSION_TAG}
