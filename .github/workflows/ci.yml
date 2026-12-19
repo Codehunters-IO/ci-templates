@@ -640,6 +640,13 @@ jobs:
       - name: Check every on-by-default switch is reachable from the caller
         run: .github/selftest/reachable-switches.test.sh
 
+      # The contract between this repository's pipelines and every repository that
+      # calls them. A pipeline that starts requesting a scope its callers do not
+      # grant gets no jobs at all, in every consumer at once, with no logs and no
+      # annotations -- so the only place to catch it is here, before a release.
+      - name: Check the pipelines request nothing their callers do not grant
+        run: .github/selftest/release-pr-credential.test.sh
+
   version-bump-rules:
     name: Version bump rules agree
     runs-on: ubuntu-latest
