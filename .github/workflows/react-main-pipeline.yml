@@ -268,11 +268,12 @@ on:
 permissions:
   contents: write
   issues: write
-  # shared-release opens the release PR with github.token.
-  pull-requests: write
   # For the OIDC path in the AWS workflows below; a caller's grant is the
   # ceiling for everything beneath it.
   id-token: write
+  # No pull-requests scope: shared-release opens the release pull request with a
+  # GitHub App token, so that privilege is its credential's, not a requirement
+  # every caller of this pipeline has to satisfy before any job can start.
 
 jobs:
   # ============================================
