@@ -1,0 +1,140 @@
+name: Rust - Architecture Validation
+
+# The module boundaries of a modular Rust workspace, checked by machine.
+# Which crate may depend on which is enforced by cargo deny [bans]
+# (rust-validate.yml) and by the workspace's own cargo-metadata test
+# (rust-test.yml). This workflow adds what neither covers:
+#   - public API snapshots: a module's surface changes only together with its
+#     committed snapshot, so the change is visible in the diff and reviewed;
+#   - cargo semver-checks for crates released to other repositories;
+#   - the workspace crate graph, drawn as Mermaid in the run summary.
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: 'Runner type'
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+      public_api_crates:
+        description: >-
+          Crates whose public API is snapshotted, one per line (e.g.
+          platform_expense). Empty = skip. Each needs
+          <public_api_dir>/<crate>.txt committed; to create or update one run
+          `cargo +nightly public-api -p <crate> --simplified > public-api/<crate>.txt`.
+        required: false
+        type: string
+        default: ''
+      public_api_dir:
+        description: 'Directory holding the committed public API snapshots'
+        required: false
+        type: string
+        default: 'public-api'
+      nightly_toolchain:
+        description: 'Nightly toolchain cargo-public-api reads rustdoc JSON with (pin a date for stable output)'
+        required: false
+        type: string
+        default: 'nightly'
+      run_semver_checks:
+        description: >-
+          Run cargo semver-checks against the pull request base. For crates
+          published to other repositories; a workspace whose modules are only
+          consumed by its own apps does not need it.
+        required: false
+        type: boolean
+        default: false
+      run_crate_graph:
+        description: 'Draw the workspace crate graph (Mermaid) in the run summary'
+        required: false
+        type: boolean
+        default: true
+
+    outputs:
+      arch_test_result:
+        description: 'Architecture validation result (success/failure)'
+        value: ${{ jobs.architecture.outputs.result }}
+
+permissions:
+  contents: read
+
+env:
+  PUBLIC_API_CRATES: ${{ inputs.public_api_crates }}
+  PUBLIC_API_DIR: ${{ inputs.public_api_dir }}
+  NIGHTLY: ${{ inputs.nightly_toolchain }}
+  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  architecture:
+    name: Architecture Validation
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+
+    outputs:
+      result: ${{ job.status }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+
+      - name: Crate graph
+        if: inputs.run_crate_graph
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked > metadata.json
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          meta = json.load(open("metadata.json"))
+          members = set(meta["workspace_members"])
+          names = {p["id"]: p["name"] for p in meta["packages"] if p["id"] in members}
+          print("### Workspace crate graph\n\n```mermaid\nflowchart TD")
+          for node in meta["resolve"]["nodes"]:
+              if node["id"] not in names:
+                  continue
+              for dep in node["deps"]:
+                  if dep["pkg"] in names and any(k["kind"] is None for k in dep["dep_kinds"]):
+                      print(f'  {names[node["id"]]} --> {names[dep["pkg"]]}')
+          print("```")
+          PY
+
+      - name: Install cargo-public-api and cargo-semver-checks
+        if: inputs.public_api_crates != '' || inputs.run_semver_checks
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd  # v2.91.13
+        with:
+          tool: cargo-public-api,cargo-semver-checks
+
+      - name: Public API snapshots
+        if: inputs.public_api_crates != ''
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          changed=0
+          while IFS= read -r crate; do
+            crate="${crate//[[:space:]]/}"
+            [ -z "$crate" ] && continue
+            snapshot="$PUBLIC_API_DIR/$crate.txt"
+            if [ ! -f "$snapshot" ]; then
+              echo "::error::No public API snapshot for $crate. Create it: cargo +$NIGHTLY public-api -p $crate --simplified > $snapshot"
+              changed=1
+              continue
+            fi
+            cargo "+$NIGHTLY" public-api -p "$crate" --simplified > "/tmp/$crate.txt"
+            if ! diff -u "$snapshot" "/tmp/$crate.txt"; then
+              echo "::error file=$snapshot::Public API of $crate changed. If intended, update the snapshot in this PR (and write an ADR for a breaking change)."
+              changed=1
+            fi
+          done <<< "$PUBLIC_API_CRATES"
+          exit "$changed"
+
+      - name: cargo semver-checks
+        if: inputs.run_semver_checks && github.event_name == 'pull_request'
+        run: cargo semver-checks --workspace --baseline-rev "$BASE_SHA"

@@ -13,6 +13,7 @@ Reusable GitHub Actions workflows for Java, KrakenD, NGINX, React, Firebase (pnp
 | React | `react-main-pipeline.yml` · `react-pr-pipeline.yml` | `templates/react-*.yml` |
 | Contracts (Hardhat/Solidity) | `contracts-main-pipeline.yml` · `contracts-pr-pipeline.yml` | `templates/contracts-*.yml` |
 | Firebase (pnpm monorepo) | `firebase-main-pipeline.yml` | `templates/firebase-*.yml` |
+| Rust (Cargo workspace) | `rust-pr-pipeline.yml` | `templates/rust-*.yml` |
 
 ## GitFlow
 
@@ -152,6 +153,7 @@ to be filled. A dash means no template exists for that step.
 | NGINX | `nginx-feature-build` | `nginx-pr-develop` | `nginx-develop-deploy` | `nginx-release-deploy` | `nginx-main-deploy` | — |
 | Contracts | `contracts-feature-build` | `contracts-pr-develop` · `contracts-pr-full` | `contracts-develop-build` | `contracts-release-publish` | `contracts-main-deploy` | — |
 | Firebase | `firebase-feature-build` | `firebase-pr-develop` | — | — | — | — |
+| Rust | `rust-pr-develop` | `rust-pr-develop` | — | — | — | — |
 
 Four things that table is saying out loud:
 
@@ -1099,6 +1101,34 @@ otherwise pulls lazily, and a Docker Hub token timeout surfaces only as
 `publish.yml` queues in one concurrency group, and a group holds one pending run: publishing
 three drafts at once runs the first and the last and cancels the middle one. Publish one,
 wait for its run, then the next; a BOM goes last.
+
+## Rust (Cargo workspace) Stack
+
+Validation only, for now: `rust-pr-pipeline.yml` behind one template,
+`rust-pr-develop.yml`, which like `java-validate` triggers on feature pushes and on
+PRs to `develop`. No image, deploy or release workflow yet.
+
+| Job | Workflow | Checks |
+|---|---|---|
+| Validate | `rust-validate.yml` | `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo deny check`, `cargo machete` |
+| Test | `rust-test.yml` | `cargo nextest` against a PostgreSQL service, `sqlx migrate run`, `cargo sqlx prepare --check`, doctests, optional `cargo llvm-cov` line gate |
+| Architecture | `rust-architecture.yml` | `cargo public-api` snapshot per module crate, `cargo semver-checks` against the PR base, crate graph as Mermaid in the run summary |
+
+### What the consumer owns
+
+- `rust-toolchain.toml`. Without it, and without the `toolchain` input, the jobs use
+  the runner's stable, which moves under you; the validate job warns.
+- `deny.toml`. Its `[bans]` with `wrappers` is what says which crate may depend on
+  which module. `run_deny` fails when the file is missing instead of skipping.
+- `.config/nextest.toml` with a `ci` profile (or set `nextest_profile`).
+- `.sqlx/` committed, when `run_sqlx_check` is on.
+- `public-api/<crate>.txt` for each crate in `public_api_crates`, created with
+  `cargo +nightly public-api -p <crate> --simplified > public-api/<crate>.txt`. A
+  changed surface fails until the snapshot is updated in the same PR.
+
+The database is a throwaway service container (`app`/`app`); `DATABASE_URL` is
+exported only when `postgres_image` is set, and `run_migrations` or
+`run_sqlx_check` without it fail with an explanation.
 
 ## Environments
 
