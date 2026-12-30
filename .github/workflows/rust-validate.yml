@@ -1,0 +1,133 @@
+name: Rust - Validate
+
+# Static gates for a Cargo workspace: formatting, clippy with warnings denied,
+# cargo deny (licences, advisories and the [bans] that enforce which crate may
+# depend on which module) and unused dependencies. Nothing here compiles the
+# tests or needs a database; rust-test.yml does that.
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: 'Runner type'
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+      toolchain:
+        description: >-
+          Rust toolchain to install (e.g. 1.92.0). Empty = whatever
+          rust-toolchain.toml pins, which rustup installs on the first cargo
+          call. Pinning in the repository is preferred: local and CI match.
+        required: false
+        type: string
+        default: ''
+      cargo_features:
+        description: 'Feature flags for clippy: --all-features, --no-default-features, or empty'
+        required: false
+        type: string
+        default: '--all-features'
+      run_fmt:
+        description: 'Run cargo fmt --check'
+        required: false
+        type: boolean
+        default: true
+      run_clippy:
+        description: 'Run cargo clippy on every target with -D warnings'
+        required: false
+        type: boolean
+        default: true
+      run_deny:
+        description: >-
+          Run cargo deny check. Needs deny.toml at the workspace root; the
+          job fails with an explanation when it is missing, because the
+          crate-edge bans live there.
+        required: false
+        type: boolean
+        default: true
+      run_machete:
+        description: 'Run cargo machete (unused dependencies)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Inputs reach scripts through env, never spliced into them: an
+# interpolated value is parsed as shell, an env var is only data.
+env:
+  TOOLCHAIN: ${{ inputs.toolchain }}
+  CARGO_FEATURES: ${{ inputs.cargo_features }}
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  validate:
+    name: fmt, clippy, deny
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          if [ -n "$TOOLCHAIN" ]; then
+            rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
+            rustup default "$TOOLCHAIN"
+          elif [ ! -f rust-toolchain.toml ] && [ ! -f rust-toolchain ]; then
+            echo "::warning::No toolchain input and no rust-toolchain.toml: using the runner's stable, which moves. Pin one in the repository."
+          fi
+          rustup component add rustfmt clippy
+          cargo --version
+          rustc --version
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+
+      - name: cargo fmt --check
+        if: inputs.run_fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        if: inputs.run_clippy
+        # CARGO_FEATURES is unquoted on purpose: empty must vanish, not become "".
+        # The workspace [lints] table decides which lints exist; -D warnings makes
+        # every one of them a failure here.
+        run: |
+          # shellcheck disable=SC2086
+          cargo clippy --workspace --all-targets $CARGO_FEATURES --locked -- -D warnings
+
+      - name: Install cargo-deny and cargo-machete
+        if: inputs.run_deny || inputs.run_machete
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd  # v2.91.13
+        with:
+          tool: cargo-deny,cargo-machete
+
+      - name: cargo deny
+        if: inputs.run_deny
+        run: |
+          set -euo pipefail
+          if [ ! -f deny.toml ]; then
+            echo "::error::run_deny is on but deny.toml is missing. It holds the [bans] that say which crate may depend on which module; without it the boundary is unchecked. Add one (cargo deny init) or set run_deny: false."
+            exit 1
+          fi
+          cargo deny --workspace --locked check
+
+      - name: cargo machete
+        if: inputs.run_machete
+        run: cargo machete
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Rust validate"
+            echo "Toolchain: $(rustc --version)"
+          } >> "$GITHUB_STEP_SUMMARY"

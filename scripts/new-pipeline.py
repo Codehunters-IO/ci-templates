@@ -23,7 +23,7 @@ OPT_IN = {"contracts-pr-full"}
 DEFAULT_ORG = "Codehunters-IO"
 # Spelled out rather than inferred from file names: role names have hyphens
 # too (release-drafts, cleanup-packages), so a prefix guess cannot tell them apart.
-STACKS = ("java", "java-library", "krakend", "react", "nginx", "contracts", "firebase", "shared")
+STACKS = ("java", "java-library", "krakend", "react", "nginx", "contracts", "firebase", "rust", "shared")
 
 
 def stack_of(name):

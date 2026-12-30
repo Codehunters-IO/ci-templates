@@ -1,0 +1,238 @@
+name: Rust - Pull Request Pipeline
+
+# Validation for a Cargo workspace: commit lint and secret scan, then
+# fmt/clippy/deny, tests against a real database, and the architecture
+# checks. Read-only: no artifact, no deploy, no release.
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: 'Runner type'
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+      toolchain:
+        description: 'Rust toolchain to install. Empty = rust-toolchain.toml'
+        required: false
+        type: string
+        default: ''
+      cargo_features:
+        description: 'Feature flags for clippy and tests: --all-features, --no-default-features, or empty'
+        required: false
+        type: string
+        default: '--all-features'
+
+      # Security
+      run_commit_lint:
+        description: 'Run commit message validation'
+        required: false
+        type: boolean
+        default: false
+      run_trufflehog:
+        description: 'Run TruffleHog secret scanning'
+        required: false
+        type: boolean
+        default: false
+      trufflehog_only_verified:
+        description: 'Only report verified secrets'
+        required: false
+        type: boolean
+        default: true
+      trufflehog_fail_on_findings:
+        description: 'Fail the workflow if secrets are found'
+        required: false
+        type: boolean
+        default: true
+      run_dependency_review:
+        description: 'Run dependency review (PR only)'
+        required: false
+        type: boolean
+        default: false
+      dependency_review_severity:
+        description: 'Minimum severity to fail: low, moderate, high, critical'
+        required: false
+        type: string
+        default: 'high'
+
+      # Validate (rust-validate.yml)
+      run_fmt:
+        description: 'Run cargo fmt --check'
+        required: false
+        type: boolean
+        default: true
+      run_clippy:
+        description: 'Run cargo clippy with -D warnings'
+        required: false
+        type: boolean
+        default: true
+      run_deny:
+        description: 'Run cargo deny check (needs deny.toml)'
+        required: false
+        type: boolean
+        default: true
+      run_machete:
+        description: 'Run cargo machete (unused dependencies)'
+        required: false
+        type: boolean
+        default: true
+
+      # Test (rust-test.yml)
+      run_test:
+        description: 'Run the test job'
+        required: false
+        type: boolean
+        default: true
+      nextest_profile:
+        description: 'nextest profile from .config/nextest.toml'
+        required: false
+        type: string
+        default: 'ci'
+      run_doctests:
+        description: 'Also run doctests'
+        required: false
+        type: boolean
+        default: true
+      postgres_image:
+        description: 'PostgreSQL service image for the tests (e.g. postgres:17-alpine). Empty = none'
+        required: false
+        type: string
+        default: ''
+      run_migrations:
+        description: 'Run sqlx migrate run before the tests'
+        required: false
+        type: boolean
+        default: false
+      migrations_path:
+        description: 'Migrations directory'
+        required: false
+        type: string
+        default: 'migrations'
+      run_sqlx_check:
+        description: 'Run cargo sqlx prepare --check'
+        required: false
+        type: boolean
+        default: false
+      run_coverage:
+        description: 'Measure line coverage with cargo-llvm-cov'
+        required: false
+        type: boolean
+        default: false
+      coverage_line_threshold:
+        description: 'Minimum line coverage percentage (0-100). 0 disables the gate'
+        required: false
+        type: number
+        default: 0
+
+      # Architecture (rust-architecture.yml)
+      run_architecture:
+        description: 'Run architecture validation (public API snapshots, semver-checks, crate graph)'
+        required: false
+        type: boolean
+        default: false
+      public_api_crates:
+        description: 'Crates whose public API is snapshotted, one per line'
+        required: false
+        type: string
+        default: ''
+      public_api_dir:
+        description: 'Directory holding the public API snapshots'
+        required: false
+        type: string
+        default: 'public-api'
+      nightly_toolchain:
+        description: 'Nightly toolchain for cargo-public-api'
+        required: false
+        type: string
+        default: 'nightly'
+      run_semver_checks:
+        description: 'Run cargo semver-checks against the PR base'
+        required: false
+        type: boolean
+        default: false
+      run_crate_graph:
+        description: 'Draw the workspace crate graph in the run summary'
+        required: false
+        type: boolean
+        default: true
+
+    outputs:
+      coverage:
+        description: 'Line coverage percentage'
+        value: ${{ jobs.test.outputs.coverage }}
+      arch_test_result:
+        description: 'Architecture validation result'
+        value: ${{ jobs.architecture.outputs.arch_test_result }}
+
+permissions:
+  contents: read
+
+jobs:
+  commit-lint:
+    name: Commit Lint
+    if: inputs.run_commit_lint
+    uses: ./.github/workflows/shared-commit-lint.yml
+    with:
+      runner: ${{ inputs.runner }}
+
+  security:
+    name: Security Scan
+    if: inputs.run_trufflehog
+    uses: ./.github/workflows/security-trufflehog.yml
+    with:
+      runner: ${{ inputs.runner }}
+      only_verified: ${{ inputs.trufflehog_only_verified }}
+      fail_on_findings: ${{ inputs.trufflehog_fail_on_findings }}
+    secrets: inherit
+
+  dependency-review:
+    name: Dependency Review
+    if: inputs.run_dependency_review
+    uses: ./.github/workflows/security-dependency-review.yml
+    with:
+      runner: ${{ inputs.runner }}
+      fail_on_severity: ${{ inputs.dependency_review_severity }}
+    secrets: inherit
+
+  validate:
+    name: Validate
+    uses: ./.github/workflows/rust-validate.yml
+    with:
+      runner: ${{ inputs.runner }}
+      toolchain: ${{ inputs.toolchain }}
+      cargo_features: ${{ inputs.cargo_features }}
+      run_fmt: ${{ inputs.run_fmt }}
+      run_clippy: ${{ inputs.run_clippy }}
+      run_deny: ${{ inputs.run_deny }}
+      run_machete: ${{ inputs.run_machete }}
+
+  test:
+    name: Test
+    if: inputs.run_test
+    needs: validate
+    uses: ./.github/workflows/rust-test.yml
+    with:
+      runner: ${{ inputs.runner }}
+      toolchain: ${{ inputs.toolchain }}
+      cargo_features: ${{ inputs.cargo_features }}
+      nextest_profile: ${{ inputs.nextest_profile }}
+      run_doctests: ${{ inputs.run_doctests }}
+      postgres_image: ${{ inputs.postgres_image }}
+      run_migrations: ${{ inputs.run_migrations }}
+      migrations_path: ${{ inputs.migrations_path }}
+      run_sqlx_check: ${{ inputs.run_sqlx_check }}
+      run_coverage: ${{ inputs.run_coverage }}
+      coverage_line_threshold: ${{ inputs.coverage_line_threshold }}
+
+  architecture:
+    name: Architecture
+    if: inputs.run_architecture
+    needs: validate
+    uses: ./.github/workflows/rust-architecture.yml
+    with:
+      runner: ${{ inputs.runner }}
+      public_api_crates: ${{ inputs.public_api_crates }}
+      public_api_dir: ${{ inputs.public_api_dir }}
+      nightly_toolchain: ${{ inputs.nightly_toolchain }}
+      run_semver_checks: ${{ inputs.run_semver_checks }}
+      run_crate_graph: ${{ inputs.run_crate_graph }}

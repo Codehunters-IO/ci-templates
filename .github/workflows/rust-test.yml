@@ -1,0 +1,197 @@
+name: Rust - Test
+
+# Runs the workspace tests with cargo-nextest against a real PostgreSQL when
+# postgres_image is set (modules are tested against a real database, not
+# mocks). Optional: sqlx prepare --check, so the offline query metadata in
+# .sqlx/ matches the migrations, and a line-coverage gate with cargo-llvm-cov.
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: 'Runner type'
+        required: false
+        type: string
+        default: 'ubuntu-latest'
+      toolchain:
+        description: 'Rust toolchain to install. Empty = rust-toolchain.toml'
+        required: false
+        type: string
+        default: ''
+      cargo_features:
+        description: 'Feature flags for the test build: --all-features, --no-default-features, or empty'
+        required: false
+        type: string
+        default: '--all-features'
+      nextest_profile:
+        description: 'nextest profile from .config/nextest.toml'
+        required: false
+        type: string
+        default: 'ci'
+      run_doctests:
+        description: 'Also run doctests (nextest does not run them)'
+        required: false
+        type: boolean
+        default: true
+      postgres_image:
+        description: >-
+          Start this PostgreSQL image as a service and export DATABASE_URL
+          (e.g. postgres:17-alpine). Empty = no database.
+        required: false
+        type: string
+        default: ''
+      run_migrations:
+        description: 'Run sqlx migrate run before the tests (needs postgres_image)'
+        required: false
+        type: boolean
+        default: false
+      migrations_path:
+        description: 'Migrations directory for sqlx migrate run'
+        required: false
+        type: string
+        default: 'migrations'
+      run_sqlx_check:
+        description: >-
+          Run cargo sqlx prepare --workspace --check: fails when .sqlx/ no
+          longer matches the queries (needs postgres_image).
+        required: false
+        type: boolean
+        default: false
+      run_coverage:
+        description: 'Measure line coverage with cargo-llvm-cov'
+        required: false
+        type: boolean
+        default: false
+      coverage_line_threshold:
+        description: 'Minimum line coverage percentage (0-100). 0 disables the gate'
+        required: false
+        type: number
+        default: 0
+
+    outputs:
+      coverage:
+        description: 'Line coverage percentage (empty when run_coverage is off)'
+        value: ${{ jobs.test.outputs.coverage }}
+
+permissions:
+  contents: read
+
+env:
+  TOOLCHAIN: ${{ inputs.toolchain }}
+  CARGO_FEATURES: ${{ inputs.cargo_features }}
+  NEXTEST_PROFILE: ${{ inputs.nextest_profile }}
+  MIGRATIONS_PATH: ${{ inputs.migrations_path }}
+  COVERAGE_LINE_THRESHOLD: ${{ inputs.coverage_line_threshold }}
+  HAS_POSTGRES: ${{ inputs.postgres_image != '' }}
+  RUN_MIGRATIONS: ${{ inputs.run_migrations }}
+  RUN_SQLX_CHECK: ${{ inputs.run_sqlx_check }}
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  test:
+    name: Test
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 45
+
+    outputs:
+      coverage: ${{ steps.coverage.outputs.line }}
+
+    # An empty image means the service does not start.
+    services:
+      postgres:
+        image: ${{ inputs.postgres_image }}
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: app
+          POSTGRES_DB: app
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U app"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check inputs
+        run: |
+          set -euo pipefail
+          if [ "$HAS_POSTGRES" != "true" ]; then
+            for flag in "run_migrations=$RUN_MIGRATIONS" "run_sqlx_check=$RUN_SQLX_CHECK"; do
+              if [ "${flag#*=}" = "true" ]; then
+                echo "::error::${flag%%=*} needs a database: set postgres_image."
+                exit 1
+              fi
+            done
+          else
+            # Throwaway credentials of the service container above, not a secret.
+            echo "DATABASE_URL=postgres://app:app@localhost:5432/app" >> "$GITHUB_ENV"
+          fi
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          if [ -n "$TOOLCHAIN" ]; then
+            rustup toolchain install "$TOOLCHAIN" --profile minimal --component llvm-tools-preview
+            rustup default "$TOOLCHAIN"
+          fi
+          rustup component add llvm-tools-preview
+          rustc --version
+
+      - name: Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
+
+      - name: Install test tools
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd  # v2.91.13
+        with:
+          tool: cargo-nextest,cargo-llvm-cov,sqlx-cli
+
+      - name: Migrations
+        if: inputs.run_migrations
+        run: sqlx migrate run --source "$MIGRATIONS_PATH"
+
+      - name: sqlx prepare --check
+        if: inputs.run_sqlx_check
+        run: cargo sqlx prepare --workspace --check -- --all-targets
+
+      - name: Tests
+        if: ${{ !inputs.run_coverage }}
+        run: |
+          # shellcheck disable=SC2086
+          cargo nextest run --workspace $CARGO_FEATURES --locked --profile "$NEXTEST_PROFILE" --no-tests=warn
+
+      - name: Tests with coverage
+        if: inputs.run_coverage
+        run: |
+          # shellcheck disable=SC2086
+          cargo llvm-cov nextest --workspace $CARGO_FEATURES --locked --profile "$NEXTEST_PROFILE" \
+            --no-tests=warn --json --summary-only --output-path coverage.json
+
+      - name: Coverage gate
+        id: coverage
+        if: inputs.run_coverage
+        run: |
+          set -euo pipefail
+          line=$(python3 -c 'import json; print(round(json.load(open("coverage.json"))["data"][0]["totals"]["lines"]["percent"], 2))')
+          echo "line=$line" >> "$GITHUB_OUTPUT"
+          echo "### Coverage: ${line}% lines (threshold ${COVERAGE_LINE_THRESHOLD}%)" >> "$GITHUB_STEP_SUMMARY"
+          if LINE="$line" python3 -c 'import os, sys; sys.exit(0 if float(os.environ["LINE"]) >= float(os.environ["COVERAGE_LINE_THRESHOLD"]) else 1)'; then
+            echo "Coverage ${line}% meets ${COVERAGE_LINE_THRESHOLD}%"
+          else
+            echo "::error::Line coverage ${line}% is below ${COVERAGE_LINE_THRESHOLD}%"
+            exit 1
+          fi
+
+      - name: Doctests
+        if: inputs.run_doctests
+        run: |
+          # shellcheck disable=SC2086
+          cargo test --workspace --doc $CARGO_FEATURES --locked

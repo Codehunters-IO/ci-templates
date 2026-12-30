@@ -1,0 +1,63 @@
+# Template: Rust workspace validation for feature/bugfix/hotfix pushes AND PRs to develop
+# Copy to: .github/workflows/pr-develop.yml
+#
+# Triggers:
+#   - push to feature/*, bugfix/*, hotfix/*  -> fast feedback on the branch head
+#   - pull_request -> develop                -> merge-ref gate (required status check)
+#
+# Runs: commit-lint + secret scan + fmt/clippy/deny/machete + tests against a
+# real PostgreSQL + architecture checks. NO artifact, NO deploy.
+#
+# The repository owns:
+#   - rust-toolchain.toml (pinned toolchain)
+#   - deny.toml with the [bans] that say which crate may depend on which module
+#   - .config/nextest.toml with a `ci` profile
+#   - public-api/<crate>.txt for every crate listed in public_api_crates
+#
+# Customize:
+#   - postgres_image / run_migrations / run_sqlx_check: drop them if the
+#     workspace has no database
+#   - public_api_crates: one module crate per line; empty disables snapshots
+#   - coverage_line_threshold: set to the current baseline, then ratchet up
+
+name: Validation
+
+on:
+  push:
+    branches:
+      - 'feature/**'
+      - 'bugfix/**'
+      - 'hotfix/**'
+  pull_request:
+    branches:
+      - develop
+
+# A newer push to the same PR or branch makes this run's answer stale.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# rust-pr-pipeline.yml runs no deploy, release or issue job, so read is all
+# it needs. Keep the block: without it the run inherits the repository's
+# default, which on older repositories is write-all.
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    uses: <org>/ci-templates/.github/workflows/rust-pr-pipeline.yml@v2
+    with:
+      run_commit_lint: true
+      run_trufflehog: true
+      run_dependency_review: true   # auto-skips on push (pull_request only)
+      postgres_image: 'postgres:17-alpine'
+      run_migrations: true
+      run_sqlx_check: true
+      run_coverage: true
+      coverage_line_threshold: 0
+      run_architecture: true
+      # One module crate per line, each with public-api/<crate>.txt committed:
+      # public_api_crates: |
+      #   my_module_a
+      #   my_module_b
+    secrets: inherit
